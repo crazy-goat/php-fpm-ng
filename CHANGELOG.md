@@ -17,6 +17,10 @@ release and no entry of their own: they are folded into the next entry (v0.5.2 a
 
 - Docs: `docs/http-direct.md` explains the one-second resolution of static file validators and its effect on `If-Range` (issue #1074).
 
+### Fixed
+
+- `pool.type = gateway`: the access log now reports zero body bytes for proxied HEAD replies (issue #1086).
+
 ## [0.18.0] - 2026-11-24
 
 ### Added

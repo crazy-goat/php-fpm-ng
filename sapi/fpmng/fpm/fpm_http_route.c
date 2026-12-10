@@ -63,6 +63,7 @@
 #include "fpm_tls_http.h"
 #include "fpm_tls_reload.h"
 #include "fpm_http_static.h"
+#include "fpm_http_sendfile.h"
 #include "fpm_child_error_log.h"
 #include "fpm_error_log_follow.h"
 #include "fpm_operator_http.h"
@@ -290,6 +291,55 @@ struct fpm_http_seen_prefix_s {
 	size_t path_len;
 	const char *pool;
 };
+
+/* Issue #659: every http.route_upgrade[] key must name a path prefix of some
+ * http.route[] entry, and every route it covers must lead to a target whose type
+ * serves WebSocket upgrades (fpm_pool_type_s.serves_websocket). Any other
+ * target would answer the Upgrade request itself, so a refusal here is
+ * better than a 502 per request. */
+static int fpm_http_validate_upgrade_routes(struct fpm_worker_pool_s *wp)
+{
+	struct key_value_s *up, *kv;
+
+	for (up = wp->config->http_route_upgrade; up; up = up->next) {
+		int found = 0;
+
+		for (kv = wp->config->http_routes; kv; kv = kv->next) {
+			const char *cursor = kv->value, *prefix;
+			size_t prefix_len;
+
+			while (fpm_http_route_next_prefix(&cursor, &prefix, &prefix_len)) {
+				struct fpm_http_route_entry_s e;
+				enum fpm_http_transport_e transport = FPM_HTTP_TARGET_FASTCGI;
+				struct fpm_worker_pool_s *target;
+				const struct fpm_pool_type_s *type;
+
+				fpm_http_route_entry_split(prefix, prefix_len, &e);
+				if (strlen(up->key) != e.path_len || memcmp(up->key, e.path, e.path_len) != 0) {
+					continue;
+				}
+				found = 1;
+				target = fpm_http_route_target_pool(wp, kv->key, &transport);
+				if (!target) {
+					return -1; /* already logged */
+				}
+				type = fpm_pool_type_resolve(target);
+				if (!type || !type->serves_websocket) {
+					zlog(ZLOG_ERROR, "[pool %s] http.route_upgrade[%s]: pool '%s' does not serve WebSocket upgrades; "
+									 "the target must be a pool.type = http-direct pool with pool.executor = worker (issue #659)",
+							wp->config->name, up->key, kv->key);
+					return -1;
+				}
+			}
+		}
+		if (!found) {
+			zlog(ZLOG_ERROR, "[pool %s] http.route_upgrade[%s]: no http.route[] entry has this path prefix",
+					wp->config->name, up->key);
+			return -1;
+		}
+	}
+	return 0;
+}
 
 /* Everything about http.route[] that can be decided from the configuration
  * alone, checked in the master with every pool section already parsed (issue
@@ -526,6 +576,19 @@ static int fpm_http_counters_alloc(struct fpm_http_gateway_s *gw, unsigned ntarg
 	return 0;
 }
 
+/* Issue #659: whether http.route_upgrade[<prefix>] names this path prefix. */
+static int fpm_http_route_upgrade_wanted(struct fpm_worker_pool_s *wp, const char *path, size_t len)
+{
+	struct key_value_s *kv;
+
+	for (kv = wp->config->http_route_upgrade; kv; kv = kv->next) {
+		if (strlen(kv->key) == len && memcmp(kv->key, path, len) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int fpm_http_routes_build(struct fpm_worker_pool_s *wp, struct fpm_http_gateway_s *gw, unsigned own_capacity)
 {
 	struct key_value_s *kv;
@@ -634,6 +697,9 @@ static int fpm_http_routes_build(struct fpm_worker_pool_s *wp, struct fpm_http_g
 				}
 			}
 			gw->routes[ri].target = &gw->targets[ti];
+			/* Issue #659: a row whose prefix is named in http.route_upgrade[] may pass a
+			 * WebSocket Upgrade through. Validation has checked the target type. */
+			gw->routes[ri].upgrade = fpm_http_route_upgrade_wanted(wp, e.path, e.path_len);
 			ri++;
 		}
 		ti++;
@@ -950,6 +1016,11 @@ static void fpm_http_gateway_settings(struct fpm_worker_pool_s *wp, struct fpm_h
 	/* Issue #686: copied as they are; validation refuses a value that cannot apply. */
 	gw->max_connections = wp->config->http_max_connections;
 	gw->max_per_client = wp->config->http_max_connections_per_client;
+	/* Issue #659: the Upgrade relay's bounds, in ms in the config and timevals here. */
+	gw->upgrade_idle.tv_sec = wp->config->http_upgrade_idle_timeout / 1000;
+	gw->upgrade_idle.tv_usec = (wp->config->http_upgrade_idle_timeout % 1000) * 1000;
+	gw->upgrade_max.tv_sec = wp->config->http_upgrade_max_duration / 1000;
+	gw->upgrade_max.tv_usec = (wp->config->http_upgrade_max_duration % 1000) * 1000;
 
 	gw->wait_policy = wp->config->http_pool_full_policy;
 	gw->wait_queue_max = wp->config->http_pool_full_queue_max;
@@ -1404,11 +1475,62 @@ static int fpm_http_init_pool_ex(struct fpm_worker_pool_s *wp, unsigned capacity
 		/* Issue #736: docroot warning, once in the master, after the routing
 		 * table is built so the presence of a FastCGI target is known. */
 		fpm_http_warn_missing_docroot(wp, gw);
+		/* Issue #649: copied after the failure points above, so the failure
+		 * block below frees it. A failed copy fails the pool, like the
+		 * operator build: a gateway that serves without the directive would
+		 * hand the client the worker's redirect header instead of the file. */
+		if (wp->config->http_sendfile_root) {
+			gw->sendfile_root = strdup(wp->config->http_sendfile_root);
+			if (!gw->sendfile_root) {
+				zlog(ZLOG_ERROR, "[pool %s] http: cannot copy http.sendfile_root (out of memory)", wp->config->name);
+				fpm_http_routes_free(gw);
+				fpm_http_operator_free(gw); /* issue #389 */
+				close(gw->listen_fd);
+				fpm_http_acl_free(gw->acl);
+				free(gw->allowed_clients);
+				fpm_http_acl_free(gw->trusted_proxies_acl);
+				free(gw->trusted_proxies);
+				free(gw->front_controller);
+				free(gw->access_log_path);
+				free(gw->http_listen_override);
+				free(gw->plain_listen_address);
+				free(gw->pool);
+				free(gw->listen_address);
+				free(gw->docroot);
+				free(gw);
+				return -1;
+			}
+		}
+		/* Issue #650: the response headers and the error pages. The page files
+		 * are read here, in the master, so a gateway process never opens one.
+		 * -t read them already (fpm_http_validate_pool()); a file that changed
+		 * since fails this start, and a reload with it is refused. */
+		if (fpm_http_reply_policy_build(wp, &gw->reply) != 0) {
+			fpm_http_routes_free(gw);
+			fpm_http_operator_free(gw);
+			close(gw->listen_fd);
+			fpm_http_acl_free(gw->acl);
+			free(gw->allowed_clients);
+			fpm_http_acl_free(gw->trusted_proxies_acl);
+			free(gw->trusted_proxies);
+			free(gw->proxy_trusted);
+			free(gw->front_controller);
+			free(gw->access_log_path);
+			free(gw->http_listen_override);
+			free(gw->plain_listen_address);
+			free(gw->pool);
+			free(gw->listen_address);
+			free(gw->docroot);
+			free(gw->sendfile_root);
+			free(gw);
+			return -1;
+		}
 		/* Issue #389: the http.operator forwarding map, built once here in the
 		 * master from every pool's operator routes and inherited by every
 		 * gateway process through fork(). A reload rebuilds it like every
 		 * other http.* setting. */
 		if (fpm_http_operator_build(wp, gw) != 0) {
+			fpm_http_reply_policy_free(&gw->reply);
 			fpm_http_operator_free(gw);
 			fpm_http_routes_free(gw);
 			close(gw->listen_fd);
@@ -1424,6 +1546,7 @@ static int fpm_http_init_pool_ex(struct fpm_worker_pool_s *wp, unsigned capacity
 			free(gw->pool);
 			free(gw->listen_address);
 			free(gw->docroot);
+			free(gw->sendfile_root);
 			free(gw);
 			return -1;
 		}
@@ -1591,6 +1714,19 @@ int fpm_http_validate_pool(struct fpm_worker_pool_s *wp) /* {{{ */
 		return -1;
 	}
 
+	if (fpm_http_sendfile_validate(wp->config->name, wp->config->http_sendfile_root) < 0) {
+		return -1;
+	}
+	/* Issue #650: -t reads the error page files, so a missing, oversize or
+	 * unknown-type page is a refusal here and not a start that fails later. */
+	{
+		struct fpm_http_reply_policy_s reply;
+
+		if (fpm_http_reply_policy_build(wp, &reply) < 0) {
+			return -1;
+		}
+		fpm_http_reply_policy_free(&reply);
+	}
 	if (fpm_conf_directive_was_set(wp->config, "http.gateways") && wp->config->http_gateways < 1) {
 		zlog(ZLOG_ERROR, "[pool %s] http.gateways must be at least 1", wp->config->name);
 		return -1;
@@ -1626,6 +1762,16 @@ int fpm_http_validate_pool(struct fpm_worker_pool_s *wp) /* {{{ */
 		zlog(ZLOG_ERROR, "[pool %s] http.upstream_read_timeout must not be negative", wp->config->name);
 		return -1;
 	}
+	/* Issue #659: a zero or negative bound would end every upgraded connection at once,
+	 * or never end it, so both are refused. */
+	if (wp->config->http_upgrade_idle_timeout <= 0) {
+		zlog(ZLOG_ERROR, "[pool %s] http.upgrade_idle_timeout must be greater than zero", wp->config->name);
+		return -1;
+	}
+	if (wp->config->http_upgrade_max_duration <= 0) {
+		zlog(ZLOG_ERROR, "[pool %s] http.upgrade_max_duration must be greater than zero", wp->config->name);
+		return -1;
+	}
 	/* Issue #686: the same bounds and the same pairing rule as http-direct
 	 * (fpm_http_direct_request.c). Both limits are per gateway process. */
 	if (wp->config->http_max_connections < 0 || wp->config->http_max_connections > 1000000 ||
@@ -1656,6 +1802,9 @@ int fpm_http_validate_pool(struct fpm_worker_pool_s *wp) /* {{{ */
 	 * startup refusal (and a `-t` failure) rather than a 502 per request on a
 	 * prefix the operator believes is configured. */
 	if (fpm_http_validate_routes(wp) != 0) {
+		return -1;
+	}
+	if (fpm_http_validate_upgrade_routes(wp) != 0) {
 		return -1;
 	}
 	/* Issue #389: http.operator. With both base paths empty there is nothing to

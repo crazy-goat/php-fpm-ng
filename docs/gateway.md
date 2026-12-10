@@ -297,6 +297,13 @@ workers, see the "Several gateway processes" section of
 [`http-gateway-pool-full.md`](http-gateway-pool-full.md) covers the opt-in
 `wait` alternative.
 
+Every `503` that the gateway writes carries `Retry-After`. The value is `1` second,
+except the NO_CERT answer of [TLS](tls.md), which sends `60`. RFC 9110 (section 15.6.4)
+allows the header on a `503` and does not require it. The gateway sends it on every
+`503` so that a client has one rule for all of them. This covers the over-cap refusal,
+the operator refusals, the readiness answer and the failure to copy the Host header.
+The pool-full answer sets the same header.
+
 **Cleartext routing boundary.** FastCGI targets use their FastCGI socket. An
 `http-direct` target is contacted over cleartext HTTP/1.1, so its `listen` must
 be a Unix socket, a numeric IPv4 address in 127/8, or the IPv6 loopback literal
@@ -384,12 +391,31 @@ An `http-direct` pool does not make an id. Its `access.format` can print the
 does not check that header. Put the pool behind a gateway with `http.request_id` set,
 or accept the value that the client sends.
 
-Limit: the gateway sends the `X-Request-Id` response header only with the replies that
-it writes with its own headers. A reply written by `evhttp_send_error()` does not carry
-it, because that call clears the response headers first. Examples are `403` and `404`,
-and some `502`, `503` and `504` replies. The pool-full `503` does carry the header,
-because the gateway writes it with `evhttp_send_reply()`. The access log line of such a
-request still has the `request_id=` field.
+Every reply that the gateway writes after it has read the request carries the
+`X-Request-Id` response header when the request has an id. That covers the errors the
+gateway writes itself (`400`, `403`, `404`, `405`, `501`, `502`, `503`, `504`), the
+pool-full `503`, and the ping and ACME error answers. These replies, except the pool-full
+`503`, are `text/plain` with the body `<reason>\n` (for example `Not Found`), not
+libevent's HTML page. A reply to a HEAD request has no body. The pool-full `503` keeps
+an HTML body with no `Content-Type`, also for HEAD (`fpm_http_reject_queued()`,
+`fpm_http.c:1170-1185`; code reading, not measured). It is a known gap: see the `bytes`
+row of the access log table. With `http.error_page[503]` set, the pool-full `503` sends
+the page instead, with its `Content-Type`, and the access log counts the page bytes
+(0 for HEAD). The access log line of the same request has the same
+`request_id=` value.
+
+One kind of reply has no id, because the id does not exist yet when libevent writes it:
+a reply that libevent writes before the gateway's request callback runs. It uses
+libevent's own HTML page, and it has no access log line. In libevent 2.1.12
+(`http.c:661-665`, `:3476-3478`) a request that fails while libevent reads it gets
+`413` for a body over `http.max_body`, and `400` for every other failure: headers
+over the limit, an invalid header line, or a request line that libevent cannot parse.
+Measured on the box: the `413` (a `Content-Length` of 999999999999, a 120-byte page)
+and the `400` for one 70000-byte header (a 94-byte page). Two more replies are not
+measured: a method that the listener does not allow (`http.c:3484`, `501`), and an
+`Expect` value that libevent does not know (`http.c:2264`, `417`).
+
+No other reply is known to lack the id. With `http.request_id = off`, no reply has the header.
 
 ### Access log format
 
@@ -420,7 +446,7 @@ This is one line for a request that went to the `api` target:
 | `uri` | string or `null` | The request target. |
 | `protocol` | string | The protocol, for example `HTTP/1.1`. |
 | `status` | number or `null` | The status code. `null` when the connection failed before a response. |
-| `bytes` | number | The body bytes counted for the access log. For the three 502s that the gateway writes itself (no answer, unfinished CGI header block, invalid `Status`), it is the 12 bytes of the `Bad Gateway` body, or 0 for a HEAD request, which gets no body. For a proxied reply it is the body length that the upstream sent, and a HEAD reply sends no body. Other replies that the gateway writes with `evhttp_send_error()`, such as the 504 of an upstream timeout, count 0. |
+| `bytes` | number | The body bytes counted for the access log. Each error reply that the gateway writes itself counts its body: the 502s, and since issue #882 the other gateway errors (`400`, `403`, `404`, `405`, `501`, `503`, `504`, and the ping and ACME error answers), and the `404` that `http.static` sends for a refused path (10 bytes, and 0 for HEAD, which gets no body). A HEAD reply counts 0, because it sends no body. If a body cannot be allocated, the count is what was sent. For a proxied reply it is the body length that the upstream sent. The pool-full `503` sends an HTML body and counts 0; this is a known gap, except with `http.error_page[503]`, where it counts the page. |
 | `referer` | string or `null` | The `Referer` header. |
 | `user_agent` | string or `null` | The `User-Agent` header. |
 | `target` | string or `null` | The `http.route[]` target. `null` where `combined` prints `target=-`. |
@@ -630,6 +656,164 @@ spec:
         periodSeconds: 5
         failureThreshold: 1
 ```
+
+### `http.response_header[]` and `http.error_page[]` (issue #650)
+
+Two directives shape the replies of the gateway. Both are off by default. Both belong to
+a gateway pool. `php-fpm-ng -t` refuses them on the other pool types.
+
+```ini
+http.response_header[Strict-Transport-Security] = "max-age=31536000; includeSubDomains"
+http.response_header[X-Frame-Options] = DENY
+http.error_page[404] = /srv/app/errors/404.html
+http.error_page[502] = /srv/app/errors/502.html
+http.error_page[503] = /srv/app/errors/503.json
+```
+
+#### `http.response_header[<Name>] = <value>`
+
+The gateway adds this header to every reply that it sends on the main listener. That covers
+the replies of a FastCGI or an HTTP target, the static files (`200` and `304`), the files
+named by `X-Accel-Redirect` and `X-Sendfile`, and the errors that the gateway writes
+itself (`404` for no route, `502`, `503`, `504`), also the ping and ready answers. The header is on the reply once.
+
+- The configured header replaces the header of the same name that the application sends.
+  The gateway drops every copy of the application's header. The name is compared without
+  regard to case.
+- Write a value that has `;` between double quotes. An unquoted `;` starts an INI comment.
+- The name has token characters only. The value is at most 4096 bytes, is not empty, and has
+  no control character. A CR or LF in a value is refused. The INI parser itself refuses a
+  quoted value that spans lines (`syntax error`).
+- `-t` refuses a name that the gateway sets itself: `Content-Length`,
+  `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`,
+  `Content-Type`, `Content-Encoding`, `Content-Range`, `Date`, `Location`, `Status`,
+  `X-Request-Id`, `X-Accel-Redirect` and `X-Sendfile`. It also refuses the names that
+  the gateway sets on some replies: `Retry-After` (every `503`), `Expires` and
+  `Cache-Control` (ping and ready), `ETag`, `Last-Modified` and `Accept-Ranges` (static
+  files), `Set-Cookie` (it would drop every cookie of the application) and `Vary`. A
+  configured value for one of them would make a second header on the reply, so the
+  header is on every reply once. The directive also refuses the prefixes
+  `Proxy-` and `X-Fpmng-`. It refuses the same name twice.
+- The `101` reply of a WebSocket upgrade does not get the headers.
+- The replies on `http.plain_listen` (the `308` redirect and the ACME answers) do not get
+  the headers. RFC 6797 section 7.2 says a host must not send `Strict-Transport-Security`
+  over a non-secure transport.
+
+#### `http.error_page[<code>] = /absolute/path.ext`
+
+The key is `404`, `502` or `503`. The gateway sends the file as the body of the error
+replies that it writes itself with this code: the `404` for no route, the `404` for a refused
+static path or a refused `X-Accel-Redirect` file, the `502` for a failed target or an invalid
+upstream `Status`, and the `503` for a full pool. An error reply of the application passes
+through unchanged, also a `404` or a `503`.
+
+- The master reads each file when it loads the configuration. `-t` refuses a missing file, a
+  file that is not a regular file, an empty file, and a file over 64 KiB (65536 bytes; exactly
+  65536 is accepted). The gateway holds the bytes: a change of the file has an effect after a
+  reload (`SIGUSR2`). A reload to a configuration whose file is gone is refused by the
+  check that runs before the reload (issue #640), and the old generation keeps its page.
+- `Content-Type` comes from the extension of the file, with the same mapping as the static
+  files (`.html` is `text/html; charset=UTF-8`, `.json` is `application/json`). `-t`
+  refuses an extension that has no type.
+- The access log counts the bytes of the page. A HEAD reply has the `Content-Type` and no
+  body, and counts 0.
+- There is no key `504`: `-t` refuses it like any other key.
+- The page replaces the body of these replies, because they use the same error path:
+  - the operator `404` and `503` (`fpm_http_operator_fwd.c`);
+  - the `503` for a pool over its cap (`fpm_http.c`, the over-cap refusal);
+  - the `503` of a failed request write to the target;
+  - the ACME `404` on the main listener.
+- On `http.plain_listen` the page replaces the body of the over-cap `503`, the
+  out-of-memory `503` replies, the ACME `404` and the `503` for a missing certificate.
+  These replies do not get the configured headers.
+- The body of the ready-probe `503` does not change. The replies that libevent writes
+  carry neither the page nor the headers.
+
+#### Why `413` is not a key
+
+libevent 2.1.12 writes the `413` for a body over `http.max_body` itself, before the
+gateway callback runs (see the replies of libevent in the section on `X-Request-Id`).
+The gateway cannot give that reply a page or a header. `-t` refuses
+`http.error_page[413]` and names this section. The same holds for the `400` that libevent
+writes for a request that it cannot read.
+
+### `http.sendfile_root` -- files named by the upstream (issue #649)
+
+`http.sendfile_root` is off by default. When it is set, the gateway can serve a
+file that a FastCGI worker names in its reply. The worker sends one of two headers:
+
+- `X-Accel-Redirect: /path` names a file below the root.
+- `X-Sendfile: /absolute/path` names a file by its full path.
+
+Set the directive to an absolute path of an existing directory other than `/`:
+
+```ini
+[gw]
+pool.type = gateway
+http.sendfile_root = /srv/app/protected
+```
+
+The gateway applies these rules to every named file:
+
+1. It resolves the name with `realpath()`. The result must lie at or below the root.
+2. It refuses a path with a dot-segment below the root.
+3. It refuses a PHP script.
+4. It serves only a regular file.
+5. It answers a refused name with `404 Not Found`. It logs the refusal at NOTICE, with the header name and the reason.
+
+When the gateway serves a file:
+
+- The client gets `200 OK`. The worker body is not sent.
+- The gateway reads the file in windows of 1 MiB with `pread()`. It reads the next window only after the client has taken the previous one. The gateway holds one window per reply, not the file. The gateway does not map the file, so a truncation during the transfer does not stop the gateway.
+- `Content-Length` equals the file size.
+- A `HEAD` request gets the length and no body. An empty file gets `200 OK` with `Content-Length: 0`.
+- The gateway does not support `Range`. A range request gets the whole file.
+- If the gateway cannot read the first window, it answers `502 Bad Gateway`.
+- If the gateway cannot read a later window, it ends the reply early. The client gets a short body, and the connection is shut down. The gateway logs a WARNING that starts with `cannot read the rest of`. `fpmng-gateway-sendfile-truncate.phpt` truncates a file during a transfer and checks this, over plain HTTP and over TLS. A mapped file would raise SIGBUS on TLS, so the TLS case guards the no-mapping rule.
+- The worker may still send its own body when the file reply ends. The gateway reads and drops it. The gateway detaches the upstream from the client before it frees the client. With the HTTP upstream transport, a byte that arrives after the detach fails the upstream and logs a WARNING that ends with `sent response bytes with no request to attach them to` (`sapi/fpmng/fpm/fpm_http_client.c:796`). With the FastCGI transport, the byte is discarded. `fpmng-gateway-sendfile-late-worker.phpt` and `fpmng-gateway-sendfile-worker-sleep.phpt` cover this case.
+
+The headers of the worker reply pass through to the client, with these exceptions:
+
+- The gateway drops `X-Accel-Redirect`, `X-Sendfile`, `Content-Length`, `Content-Range`, `Transfer-Encoding`, `Content-Encoding`, `Accept-Ranges` and `X-Request-Id`.
+- The gateway drops the hop-by-hop headers `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer` and `Upgrade`.
+- The gateway keeps `Content-Disposition`, `Cache-Control`, `Set-Cookie`, `Expires`, `Last-Modified` and the other headers of the worker.
+- The gateway keeps the `Content-Type` of the worker when the worker sets one. Without it, the gateway sets a type from the file name.
+- PHP sends its `default_mimetype` (`text/html` by default) when the script sets no type. A worker that sends a PDF must set `Content-Type` itself.
+- The gateway adds its own `X-Request-Id`. It adds `X-Fpmng-Queue-Wait` when it measured the queue wait.
+
+A refused name gets `404 Not Found` with a body of `Not Found`. The worker headers do not reach the client.
+
+Memory: `sapi/fpmng/tests/fpmng-gateway-sendfile-memory.phpt` sends a 200 MB file to a slow
+reader and checks the VmRSS of the gateway process against a bound of 64 MB. On the
+test box (lane 24000), the build at commit 97a5d0c reaches a peak VmRSS of 187256 kB
+(idle 5856 kB) and fails the test. The build with the windowed reader passes the bound.
+The test does not print the peak of the new build, so that number is not measured.
+
+With the directive unset, the gateway does not act on these headers. It forwards
+them to the client like any other header.
+
+Security notes:
+
+- Set the root to a directory that holds only files you want to serve. Any
+  client can read any file below the root that the worker names.
+- Only the worker chooses the name. Check access in the application before
+  the worker sends the header. A client that can pick the value of the header
+  can pick the file.
+- A symbolic link below the root is resolved. A link that points outside the
+  root is refused.
+- The directive is refused by `pool.type = fastcgi` and by `pool.type = http-direct`.
+  `php-fpm-ng -t` refuses it there.
+- `php-fpm-ng -t` refuses a root that is not an absolute path, that is not an
+  existing directory, or that is `/`.
+- The HTTP upstream transport is not tested. `fpm_http_client.c:537` calls
+  `fpm_http_start_reply()`, so the same hook runs for that transport
+  (`fpm_http_fcgi.c:712`).
+
+Tests: `sapi/fpmng/tests/fpmng-gateway-sendfile.phpt`,
+`sapi/fpmng/tests/fpmng-gateway-sendfile-config.phpt`,
+`sapi/fpmng/tests/fpmng-gateway-sendfile-memory.phpt`,
+`sapi/fpmng/tests/fpmng-gateway-sendfile-truncate.phpt` and
+`sapi/fpmng/tests/fpmng-gateway-sendfile-unset.phpt`.
 
 ### What the gateway type refuses
 
@@ -1112,11 +1296,13 @@ beside the gateway, with `/ping` and `/_fpm_status` in their upstream meaning.
 
 ### Three things the example shows that are easy to forget
 
-- **`[ws]` is not routed through the gateway.** WebSockets cannot be carried
-  over FastCGI at all, and #344's HTTP/1.1 client is not a passthrough either;
-  #343 does them natively on the worker executor. That pool has its own public
-  port, and it is the first place where "the gateway is the entry point" is
-  not the whole truth.
+- **`[ws]` is not routed through the gateway by default.** WebSockets cannot be
+  carried over FastCGI. The gateway passes a WebSocket `Upgrade` on only when
+  the operator sets `http.route_upgrade[<prefix>] = websocket` (issue #659).
+  The target must be a worker-executor `http-direct` pool. Without that
+  directive the gateway answers `501`. The rules, the timeouts and the
+  connection limit are in `docs/http-route.md`. The example's `[ws]` pool has
+  its own public port, which stays the simplest entry point for WebSockets.
 - **`[app]` has status under two names and it is not a duplicate.**
   `pm.status_path` is the page on the FastCGI socket for nginx;
   `operator.status = on` is the page on the operator listener. Two sockets,

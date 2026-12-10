@@ -13,6 +13,10 @@ release and no entry of their own: they are folded into the next entry (v0.5.2 a
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: `docs/http-direct.md` explains the one-second resolution of static file validators and its effect on `If-Range` (issue #1074).
+
 ## [0.18.0] - 2026-11-24
 
 ### Added

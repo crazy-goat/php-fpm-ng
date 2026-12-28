@@ -153,6 +153,7 @@ struct {								\
 #include "fpm_http_auth.h"
 #include "fpm_http_access_log.h"
 #include "fpm_http_request_id.h"
+#include "fpm_http_error.h"
 #include "fpm_clock.h"
 #include "fpm_scoreboard.h"
 #include "fpm_request.h"
@@ -1166,12 +1167,20 @@ static void fpm_http_reject_queued(fpm_http_conn *c)
 		c->gw->pool, c->target->pool);
 	fpm_http_counter_incr(c->target->rejected_total);
 	if (answer) {
-		body = evbuffer_new();
+		const struct fpm_http_error_page_s *page = fpm_http_reply_policy_page(&c->gw->reply, FPM_HTTP_SERVICE_UNAVAIL);
 
 		evhttp_add_header(evhttp_request_get_output_headers(req), "Retry-After", FPM_HTTP_RETRY_AFTER);
-		if (body) {
-			evbuffer_add_printf(body, "<HTML><HEAD>\n<TITLE>503 Service Unavailable</TITLE>\n"
-				"</HEAD><BODY>\n<H1>Service Unavailable</H1>\n</BODY></HTML>\n");
+		if (page) {
+			/* Issue #650: the page goes into the output buffer of req, so the
+			 * send below has no body of its own. The access log counts its
+			 * length (0 for HEAD), as every error reply does (issue #882). */
+			c->bytes_out = fpm_http_error_page_put(page, req);
+		} else {
+			body = evbuffer_new();
+			if (body) {
+				evbuffer_add_printf(body, "<HTML><HEAD>\n<TITLE>503 Service Unavailable</TITLE>\n"
+					"</HEAD><BODY>\n<H1>Service Unavailable</H1>\n</BODY></HTML>\n");
+			}
 		}
 	}
 	fpm_http_log_response(c->gw, req, c->remote_addr[0] ? c->remote_addr : c->peer_addr,
@@ -1917,9 +1926,9 @@ static bool fpm_http_client_request_id_inbound(struct fpm_http_gateway_s *gw,
 }
 
 /* Issue #642: the request's id, if http.request_id is on, and the start time
- * for duration_ms. The id is also the X-Request-Id response header; the
- * header is removed again by any evhttp_send_error() reply, which clears the
- * output headers (see fpm_http_start_reply() for the replies that keep it). */
+ * for duration_ms. The id is also the X-Request-Id response header. Every
+ * error reply keeps it: fpm_http_error_prepare() copies it before it clears
+ * the output headers. evhttp_send_error() would clear it (issue #882). */
 static void fpm_http_client_request_id_assign(struct fpm_http_gateway_s *gw,
 		struct fpm_http_client_s *cl, struct evhttp_request *req)
 {
@@ -1955,6 +1964,7 @@ static void fpm_http_client_request_begin(struct fpm_http_gateway_s *gw,
 	/* Issue #652: until the request is routed, it is the gateway's own answer. */
 	cl->duration_row = FPM_HTTP_DURATION_ROW_LOCAL;
 	cl->duration_observed = 0;
+	cl->reply_headers = 0;
 	fpm_http_client_request_id_assign(gw, cl, req);
 	if (cl->ka_timer) {
 		event_del(cl->ka_timer);
@@ -1966,6 +1976,19 @@ static void fpm_http_client_request_begin(struct fpm_http_gateway_s *gw,
 	if (gw->write_timeout_ms > 0 && cl->evcon) {
 		bufferevent_set_timeouts(evhttp_connection_get_bufferevent(cl->evcon), NULL, &gw->write_timeout);
 	}
+}
+
+/* Issue #650: the gateway of this process, set by fpm_http_request(). One
+ * gateway runs per process, and a connection's client node is found through its
+ * index. */
+static struct fpm_http_gateway_s *fpm_http_self;
+
+int fpm_http_reply_headers_wanted(struct evhttp_request *req)
+{
+	struct evhttp_connection *evcon = evhttp_request_get_connection(req);
+	struct fpm_http_client_s *cl = (fpm_http_self && evcon) ? fpm_http_client_index_find(&fpm_http_self->client_index, evcon) : NULL;
+
+	return cl && cl->reply_headers;
 }
 
 /* Issue #641: one step of the graceful drain. A connection is idle when no
@@ -2117,6 +2140,7 @@ static int fpm_http_serve_static(struct fpm_http_gateway_s *gw, struct evhttp_re
 	st.root_unresolved = gw->docroot;	/* resolved per request, after the cheap rejects; NULL or unresolvable serves nothing */
 	st.log = fpm_http_static_log_response;
 	st.log_ctx = &ctx;
+	st.not_found_page = fpm_http_reply_policy_page(&gw->reply, HTTP_NOTFOUND);	/* issue #650 */
 
 	return fpm_http_static_serve(&st, req, path, path_len, script_missing);
 }
@@ -2159,8 +2183,8 @@ static int fpm_http_serve_acme_challenge(struct fpm_http_gateway_s *gw, struct e
 		/* Still answered locally: this namespace belongs to ACME whatever the
 		 * method, and forwarding a POST here to the application would expose
 		 * a path the application never routes. */
-		fpm_http_log_response(gw, req, remote_addr, NULL, 405, 0, NULL);
-		evhttp_send_error(req, 405, "Method Not Allowed");
+		fpm_http_log_response(gw, req, remote_addr, NULL, 405, fpm_http_error_prepare(req, 405, "Method Not Allowed"), NULL);
+		fpm_http_error_send(req, 405, "Method Not Allowed");
 		return 1;
 	}
 
@@ -2168,8 +2192,9 @@ static int fpm_http_serve_acme_challenge(struct fpm_http_gateway_s *gw, struct e
 		? fpm_acme_challenge_lookup(token, keyauth, sizeof(keyauth))
 		: -1;
 	if (len < 0) {
-		fpm_http_log_response(gw, req, remote_addr, NULL, HTTP_NOTFOUND, 0, NULL);
-		evhttp_send_error(req, HTTP_NOTFOUND, "ACME challenge is not provisioned");
+		fpm_http_log_response(gw, req, remote_addr, NULL, HTTP_NOTFOUND,
+			fpm_http_error_prepare(req, HTTP_NOTFOUND, "ACME challenge is not provisioned"), NULL);
+		fpm_http_error_send(req, HTTP_NOTFOUND, "ACME challenge is not provisioned");
 		return 1;
 	}
 
@@ -2195,8 +2220,9 @@ static int fpm_http_serve_acme_challenge(struct fpm_http_gateway_s *gw, struct e
 			if (body) {
 				evbuffer_free(body);
 			}
-			fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY, 0, NULL);
-			evhttp_send_error(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
+			fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY,
+				fpm_http_error_prepare(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway"), NULL);
+			fpm_http_error_send(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
 			return 1;
 		}
 		fpm_http_log_response(gw, req, remote_addr, NULL, HTTP_OK, (size_t) len, NULL);
@@ -2243,8 +2269,9 @@ static int fpm_http_serve_ping(struct fpm_http_gateway_s *gw, struct evhttp_requ
 		if (body) {
 			evbuffer_free(body);
 		}
-		fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY, 0, NULL);
-		evhttp_send_error(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
+		fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY,
+			fpm_http_error_prepare(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway"), NULL);
+		fpm_http_error_send(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
 		return 1;
 	}
 
@@ -2382,8 +2409,9 @@ static int fpm_http_serve_ready(struct fpm_http_gateway_s *gw, struct evhttp_req
 		if (body) {
 			evbuffer_free(body);
 		}
-		fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY, 0, NULL);
-		evhttp_send_error(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
+		fpm_http_log_response(gw, req, remote_addr, NULL, FPM_HTTP_BAD_GATEWAY,
+			fpm_http_error_prepare(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway"), NULL);
+		fpm_http_error_send(req, FPM_HTTP_BAD_GATEWAY, "Bad Gateway");
 		return 1;
 	}
 
@@ -2392,6 +2420,7 @@ static int fpm_http_serve_ready(struct fpm_http_gateway_s *gw, struct evhttp_req
 	/* Same no-cache headers as ping.path: a cached readiness answer is a lie. */
 	evhttp_add_header(out, "Expires", "Thu, 01 Jan 1970 00:00:00 GMT");
 	evhttp_add_header(out, "Cache-Control", "no-cache, no-store, must-revalidate, max-age=0");
+	fpm_http_reply_headers(req, code);
 	bytes = evbuffer_get_length(body);
 	fpm_http_log_response(gw, req, remote_addr, NULL, code, bytes, NULL);
 	evhttp_send_reply(req, code, reason, body);
@@ -2472,7 +2501,7 @@ static int fpm_http_plain_try_acme(struct evhttp_request *req, void *arg)
  * for one request. A connection is judged once, on its first request or when
  * the accept-time pickup gets to it, whichever is first (fpm_http_direct_conn.c).
  * Nonzero means the connection is over the cap: the caller answers 503, and
- * evhttp_send_error() closes the connection because it sends Connection: close. */
+ * the reply closes the connection (Connection: close, fpm_http_error_prepare()). */
 static int fpm_http_gateway_request_capped(struct fpm_http_gateway_s *gw, struct evhttp_connection *evcon)
 {
 	if (!gw || !gw->conns || !evcon) {
@@ -2517,7 +2546,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 	if (over_client_cap) {
 		/* Issue #686: over http.max_connections_per_client. Answered before the
 		 * HTTP-01 challenge and the redirect, as on the public listener. */
-		evhttp_send_error(req, 503, "Too many connections");
+		fpm_http_error_reply(req, 503, "Too many connections");
 		return;
 	}
 
@@ -2540,8 +2569,11 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 		 * worker -- so the challenge answered above remains the only thing
 		 * this listener ever returns before the certificate exists. */
 		if (gw && !gw->tls_ready) {
+			/* 60, not the 1 of every other 503: docs/tls.md documents this one. */
+			fpm_http_error_prepare(req, HTTP_SERVUNAVAIL, "Service Unavailable");
+			evhttp_remove_header(headers, "Retry-After");
 			evhttp_add_header(headers, "Retry-After", "60");
-			evhttp_send_error(req, HTTP_SERVUNAVAIL, "Service Unavailable");
+			fpm_http_error_send(req, HTTP_SERVUNAVAIL, "Service Unavailable");
 			return;
 		}
 	}
@@ -2552,7 +2584,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 		int have = fpm_http_absolute_authority(uri, authority, sizeof(authority));
 
 		if (have < 0) {
-			evhttp_send_error(req, HTTP_BADREQUEST, "Bad Request");
+			fpm_http_error_reply(req, HTTP_BADREQUEST, "Bad Request");
 			return;
 		}
 		if (have > 0) {
@@ -2565,7 +2597,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 		uri = ZSTR_VAL(target.s);
 	}
 	if (!host || !*host || strchr(host, '\r') || strchr(host, '\n') || !uri) {
-		evhttp_send_error(req, HTTP_BADREQUEST, "Bad Request");
+		fpm_http_error_reply(req, HTTP_BADREQUEST, "Bad Request");
 		smart_str_free(&target);
 		return;
 	}
@@ -2573,7 +2605,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 		const char *end = strchr(host, ']');
 
 		if (!end || (end[1] && end[1] != ':')) {
-			evhttp_send_error(req, HTTP_BADREQUEST, "Bad Request");
+			fpm_http_error_reply(req, HTTP_BADREQUEST, "Bad Request");
 			smart_str_free(&target);
 			return;
 		}
@@ -2585,7 +2617,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 	}
 	if (!redirect_host || !*redirect_host) {
 		free(redirect_host);
-		evhttp_send_error(req, HTTP_SERVUNAVAIL, "Service Unavailable");
+		fpm_http_error_reply(req, HTTP_SERVUNAVAIL, "Service Unavailable");
 		smart_str_free(&target);
 		return;
 	}
@@ -2594,7 +2626,7 @@ static void fpm_http_plain_answer(struct evhttp_request *req, void *arg)
 	location = malloc(len);
 	if (!location) {
 		free(redirect_host);
-		evhttp_send_error(req, HTTP_SERVUNAVAIL, "Service Unavailable");
+		fpm_http_error_reply(req, HTTP_SERVUNAVAIL, "Service Unavailable");
 		smart_str_free(&target);
 		return;
 	}
@@ -2738,12 +2770,20 @@ void fpm_http_dispatch(struct fpm_http_gateway_s *gw, fpm_http_conn *c, int scri
 	if (error) {
 		struct evhttp_request *req = c->req;
 
+		/* The two ops->write_request implementations answer 400, 501 or 503:
+		 * fpm_http_http_write_request() (400, 501) and fpm_http_build_request()
+		 * (400, and 503 when the Host copy fails). Any other code would get
+		 * "Bad Request" below, so a new return code needs a reason here. */
+		const char *reason = error == HTTP_NOTIMPLEMENTED ? "Not Implemented"
+			: error == FPM_HTTP_SERVICE_UNAVAIL ? "Service Unavailable" : "Bad Request";
+		size_t bytes = fpm_http_error_prepare(req, error, reason);
+
 		fpm_http_log_response(gw, req, c->remote_addr[0] ? c->remote_addr : c->peer_addr,
-			c->remote_user, error, 0, target);
+			c->remote_user, error, bytes, target);
 		c->evcon = NULL;
 		fpm_http_conn_free(c);
 		/* Sent last, on the local `req`: see fpm_http_finish(). */
-		evhttp_send_error(req, error, NULL);
+		fpm_http_error_send(req, error, reason);
 		return;
 	}
 
@@ -2826,6 +2866,17 @@ void fpm_http_request(struct evhttp_request *req, void *arg)
 		}
 	}
 	fpm_http_client_request_begin(gw, client, req);
+	/* Issue #650: the configured headers, on the main listener only. The
+	 * plain-HTTP companion (308 and ACME) never carries them: RFC 6797 7.2 says
+	 * an HSTS host must not send the header over a non-secure transport. They
+	 * are added here, like X-Request-Id, and every site that clears the output
+	 * headers adds them back (fpm_http_error_prepare(), the invalid-Status 502
+	 * in fpm_http_start_reply(), fpm_http_sendfile_reply()). */
+	fpm_http_reply_headers_add(&gw->reply, evhttp_request_get_output_headers(req));
+	if (client) {
+		client->reply_headers = 1;
+	}
+	fpm_http_self = gw;
 
 	/* Reaching this callback means the client delivered the whole request
 	 * (evhttp buffers headers AND body before dispatching), so its read
@@ -2843,14 +2894,15 @@ void fpm_http_request(struct evhttp_request *req, void *arg)
 		 * else the socket peer. X-Forwarded-For is deliberately NOT run through it,
 		 * so an address rejected here is the one the connection (or its PROXY
 		 * header) named. */
-		fpm_http_log_response(gw, req, peer_addr, NULL, 403, 0, NULL);
-		evhttp_send_error(req, 403, "Forbidden");
+		fpm_http_log_response(gw, req, peer_addr, NULL, 403, fpm_http_error_prepare(req, 403, "Forbidden"), NULL);
+		fpm_http_error_send(req, 403, "Forbidden");
 		fpm_http_count_local(gw);	/* #390: answered here, not forwarded */
 		return;
 	}
 	if (over_client_cap) {
-		fpm_http_log_response(gw, req, peer_addr, NULL, 503, 0, NULL);
-		evhttp_send_error(req, 503, "Too many connections");
+		fpm_http_log_response(gw, req, peer_addr, NULL, 503,
+			fpm_http_error_prepare(req, 503, "Too many connections"), NULL);
+		fpm_http_error_send(req, 503, "Too many connections");
 		fpm_http_count_local(gw);	/* #390: answered here, not forwarded */
 		return;
 	}
@@ -2862,8 +2914,9 @@ void fpm_http_request(struct evhttp_request *req, void *arg)
 		char authority[FPM_HTTP_AUTHORITY_MAX];
 
 		if (fpm_http_absolute_authority(evhttp_request_get_uri(req), authority, sizeof(authority)) < 0) {
-			fpm_http_log_response(gw, req, peer_addr, NULL, 400, 0, NULL);
-			evhttp_send_error(req, HTTP_BADREQUEST, "Bad Request");
+			fpm_http_log_response(gw, req, peer_addr, NULL, 400,
+				fpm_http_error_prepare(req, HTTP_BADREQUEST, "Bad Request"), NULL);
+			fpm_http_error_send(req, HTTP_BADREQUEST, "Bad Request");
 			fpm_http_count_local(gw);
 			return;
 		}
@@ -2956,12 +3009,13 @@ void fpm_http_request(struct evhttp_request *req, void *arg)
 		 * (the NULL passed below), which is what #341's field already means
 		 * for a request this gateway answered itself. */
 		if (!c->target) {
-			fpm_http_log_response(gw, req, effective_addr, NULL, HTTP_NOTFOUND, 0, NULL);
+			fpm_http_log_response(gw, req, effective_addr, NULL, HTTP_NOTFOUND,
+				fpm_http_error_prepare(req, HTTP_NOTFOUND, "Not Found"), NULL);
 			fpm_http_count_local(gw);	/* #390: no route covers this path */
 			c->evcon = NULL;
 			fpm_http_conn_free(c);
 			/* Sent last: the send may end the request (see fpm_http_finish()). */
-			evhttp_send_error(req, HTTP_NOTFOUND, "Not Found");
+			fpm_http_error_send(req, HTTP_NOTFOUND, "Not Found");
 			return;
 		}
 		/* Issue #341: fpmng_gateway_requests_total{target=...} -- every request

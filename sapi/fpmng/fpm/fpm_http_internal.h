@@ -107,6 +107,7 @@ struct {								\
 #include "fpm_tls_reload.h"
 /* The request-target contract both ingresses read, since #681 (fpm_http_target.h). */
 #include "fpm_http_target.h"
+#include "fpm_http_reply_policy.h"
 
 #define FPM_HTTP_MAX_CGI_HEADERS (64 * 1024)
 /* Largest content length we put in a FastCGI record. The protocol allows
@@ -124,10 +125,12 @@ struct {								\
 #define FPM_HTTP_BAD_GATEWAY     502 /* libevent has no constant for it */
 #define FPM_HTTP_SERVICE_UNAVAIL 503 /* libevent has no constant for it */
 #define FPM_HTTP_GATEWAY_TIMEOUT 504 /* libevent has no constant for it; http.upstream_* timeout, issue #716 */
-#define FPM_HTTP_RETRY_AFTER     "1" /* Retry-After seconds sent with a 503 on a full pool */
-/* The body of every 502 the gateway writes itself. The access log counts its
- * length (issue #858), so the bytes field and the body on the wire cannot
- * drift apart. A HEAD reply sends no body and counts 0. */
+#define FPM_HTTP_RETRY_AFTER     "1" /* Retry-After seconds on every 503 the gateway writes (fpm_http_error.c); NO_CERT sends 60 instead (docs/tls.md) */
+/* The body of the invalid-Status 502 (fpm_http_fcgi.c). The other 502s the
+ * gateway writes get the same 12 bytes from fpm_http_error_prepare(), and the
+ * tests pin both at 12. The access log counts the length (issue #858), so the
+ * bytes field and the body on the wire cannot drift apart. A HEAD reply sends no
+ * body and counts 0. */
 #define FPM_HTTP_BAD_GATEWAY_BODY     "Bad Gateway\n"
 #define FPM_HTTP_BAD_GATEWAY_BODY_LEN (sizeof(FPM_HTTP_BAD_GATEWAY_BODY) - 1)
 
@@ -463,6 +466,12 @@ struct fpm_http_client_s {
 	 * plain wrapper's timing, so the second call must not observe again.
 	 * Reset by fpm_http_client_request_begin(). */
 	unsigned duration_observed;
+	/* Issue #650: 1 when the request in flight came in on the main listener,
+	 * so its replies carry the configured response headers. fpm_http_request()
+	 * sets it, fpm_http_client_request_begin() clears it, and the plain-HTTP
+	 * companion never sets it (RFC 6797 7.2). Read by
+	 * fpm_http_reply_headers_wanted(). */
+	unsigned reply_headers;
 	/* Issue #642: the id of the request in flight, "" when http.request_id is
 	 * off or no id could be made. Sent to the target and logged. */
 	char request_id[FPM_HTTP_REQUEST_ID_SIZE];
@@ -512,6 +521,7 @@ struct fpm_http_gateway_s {
 	int proxy_only;
 	char *docroot;
 	char *sendfile_root;			/* http.sendfile_root, NULL when unset (issue #649) */
+	struct fpm_http_reply_policy_s reply;	/* http.response_header[] and http.error_page[], built in the master (issue #650) */
 	int listen_fd;
 	int plain_listen_fd;
 	int backlog;
@@ -914,7 +924,7 @@ struct _fpm_http_conn {
 	char remote_addr[FPM_HTTP_FORWARDED_ADDR_LEN];		/* effective REMOTE_ADDR: fwd.remote_addr or peer_addr */
 	char remote_user[FPM_HTTP_AUTH_USER_LEN];		/* from Authorization: Basic, for CGI var and access log */
 	int status;						/* HTTP status finally sent, -1 until known; for the access log */
-	size_t bytes_out;					/* body bytes for the access log. The 502s the gateway writes itself count their body (issue #858), 0 for HEAD. A proxied HEAD reply counts the upstream body length, though no body is sent. Every other reply written with evhttp_send_error() (the 504, the ping, ACME and OOM 502s) still counts 0 */
+	size_t bytes_out;					/* body bytes for the access log. The 502s the gateway writes itself count their body (issue #858), 0 for HEAD. A proxied HEAD reply also counts 0, because libevent sends no body. Other local error replies count the body that fpm_http_error_prepare() puts in the output buffer (issue #882); the static refusal 404 does not use this field, fpm_http_static_log_response() passes its count (10, 0 for HEAD) directly; fpm_http_reject_queued() (pool full, HTML body) still counts 0 */
 
 	/* http.pool_full_policy = wait (issue #309). All three are dead unless
 	 * the pool opted in: when this request was put on gw->waiting, the

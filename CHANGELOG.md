@@ -13,6 +13,10 @@ release and no entry of their own: they are folded into the next entry (v0.5.2 a
 
 ## [Unreleased]
 
+### Added
+
+- New fuzz harness `fuzz_http_host` for `fpm_http_host_parse()` (`sapi/fpmng/fpm/fpm_http_host.c`), the parser of the untrusted Host header that host-bound `http.route[]` entries are matched on. The oracle does not repeat the grammar: an accepted name contains only lower-case letters, digits, `.` and `-`, has no empty label, and is never longer than its input. Picked up by `build/fuzz.sh` and the CI job `fuzz` through the glob, no script change (issue #1069).
+
 ### Changed
 
 - Docs: `docs/http-direct.md` explains the one-second resolution of static file validators and its effect on `If-Range` (issue #1074).
